@@ -32,7 +32,8 @@ class Expense(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(String(64), index=True)
-    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 此帳號自己的編號
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 此帳號、該月份的編號
+    seq_month: Mapped[str | None] = mapped_column(String(7), nullable=True)  # YYYY-MM
     amount: Mapped[float] = mapped_column(Float)
     category: Mapped[str] = mapped_column(String(64), default="其他")
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)

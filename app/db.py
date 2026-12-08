@@ -84,6 +84,28 @@ def _backfill_user_seq(conn, table: str) -> None:
     )
 
 
+def _prepare_expense_month_seq(conn) -> None:
+    """記帳編號改成每個月一組。舊的 #283 留在原月份，不重編。"""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(conn)
+    cols = {c["name"] for c in insp.get_columns("expenses")}
+    if "seq_month" not in cols:
+        conn.execute(text("ALTER TABLE expenses ADD COLUMN seq_month VARCHAR(7)"))
+    if conn.dialect.name == "sqlite":
+        expr = "strftime('%Y-%m', COALESCE(spent_at, created_at))"
+    else:
+        expr = "to_char(COALESCE(spent_at, created_at), 'YYYY-MM')"
+    conn.execute(text(f"UPDATE expenses SET seq_month = {expr} WHERE seq_month IS NULL"))
+    conn.execute(text("DROP INDEX IF EXISTS uq_expenses_user_seq"))
+    conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_expenses_user_month_seq "
+            "ON expenses (user_id, seq_month, seq)"
+        )
+    )
+
+
 def _reclassify_miscategorized_income(conn) -> None:
     """只改已記錯的那一筆：#136、10/3、其他、$300、項目收入。其餘舊帳不動。"""
     from sqlalchemy import text
@@ -125,13 +147,15 @@ def init_db() -> None:
             if "seq" not in cols:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN seq INTEGER"))
             _backfill_user_seq(conn, table)
-            conn.execute(
-                text(
-                    f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{table}_user_seq "
-                    f"ON {table} (user_id, seq)"
+            if table != "expenses":
+                conn.execute(
+                    text(
+                        f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{table}_user_seq "
+                        f"ON {table} (user_id, seq)"
+                    )
                 )
-            )
         if "expenses" in names:
+            _prepare_expense_month_seq(conn)
             _reclassify_miscategorized_income(conn)
 
 

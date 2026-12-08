@@ -27,6 +27,7 @@ from .expenses import (
     record_refund,
     extract_period_hint,
     get_pending_images,
+    parse_expense_pointer,
     parse_expense_utterances,
     public_media_url,
     record_expense,
@@ -155,14 +156,11 @@ def _a_expenses(user_id: str, text: str, intent: Intent) -> AgentReply | None:
     t = text.strip()
 
     if intent == Intent.EXPENSE_DELETE:
-        m_del = re.search(
-            r"(?:刪除|刪掉|刪去|移除|取消)\s*(?:這筆|該筆|記帳)?\s*[#＃]?\s*(\d{1,6})",
-            t,
-        )
-        if not m_del:
+        m_del_seq, m_del_when = parse_expense_pointer(t)
+        if not m_del_seq:
             return None
         with session_scope() as session:
-            msg = delete_expense_record(session, user_id, int(m_del.group(1)))
+            msg = delete_expense_record(session, user_id, m_del_seq, when=m_del_when)
         return _reply(msg, title="記帳")
 
     if intent == Intent.EXPENSE_REFUND_CANCEL:

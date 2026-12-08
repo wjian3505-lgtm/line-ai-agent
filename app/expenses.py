@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from .calendar_google import parse_user_date, parse_user_month, parse_user_year
 from .config import settings
 from .models import Expense
-from .user_seq import find_by_seq, next_seq, show_no
+from .user_seq import find_expense_in_month, month_key, next_expense_seq, show_no
 
 CATEGORIES = ("伙食", "購物", "交通", "娛樂", "投資", "訂閱", "其他")
 _pending_images: ContextVar[list] = ContextVar("expense_pending_images", default=None)
@@ -161,9 +161,11 @@ def record_expense(
     as_income = _text_has_income_word(note)
     cat = INCOME_CATEGORY if as_income else classify_category(note, category)
     when = spent_at or datetime.now()
+    seq, seq_month = next_expense_seq(session, user_id, when)
     item = Expense(
         user_id=user_id,
-        seq=next_seq(session, Expense, user_id),
+        seq=seq,
+        seq_month=seq_month,
         amount=float(amount),
         category=cat,
         note=note or None,
@@ -192,11 +194,74 @@ def record_expense(
     }
 
 
-def delete_expense_record(session: Session, user_id: str, expense_id: int) -> str:
-    """依編號刪除一筆記帳（只能刪自己的）。"""
-    item = find_by_seq(session, Expense, user_id, expense_id)
+def expense_month_anchor(text: str, *, now: Optional[datetime] = None) -> datetime:
+    """指令裡的月份。沒寫就用現在。10 月在 1 月說，算去年 10 月。"""
+    current = now or datetime.now()
+    raw = text or ""
+    named = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月", raw)
+    if named:
+        month = int(named.group(2))
+        if 1 <= month <= 12:
+            return datetime(int(named.group(1)), month, 1, 12)
+    if re.search(r"本月|這個月|當月", raw):
+        return current
+    digit = re.search(r"(?<!\d)(\d{1,2})\s*月", raw)
+    labels = (
+        ("十二", 12),
+        ("十一", 11),
+        ("十", 10),
+        ("九", 9),
+        ("八", 8),
+        ("七", 7),
+        ("六", 6),
+        ("五", 5),
+        ("四", 4),
+        ("三", 3),
+        ("二", 2),
+        ("一", 1),
+    )
+    month = None
+    if digit and 1 <= int(digit.group(1)) <= 12:
+        month = int(digit.group(1))
+    else:
+        for label, value in labels:
+            if re.search(rf"{label}\s*月", raw):
+                month = value
+                break
+    if month is None:
+        return current
+    year = current.year
+    if month > current.month:
+        year -= 1
+    return datetime(year, month, 1, 12)
+
+
+def parse_expense_pointer(text: str, *, now: Optional[datetime] = None) -> tuple[Optional[int], datetime]:
+    """(編號, 所屬月份)。有 # 就用 # 後面的數字，避免把「10月」當成編號。"""
+    when = expense_month_anchor(text, now=now)
+    numbered = re.search(r"[#＃]\s*(\d+)", text or "")
+    if numbered:
+        return int(numbered.group(1)), when
+    if re.search(r"\d{1,2}\s*月|[一二三四五六七八九十]{1,3}\s*月", text or ""):
+        return None, when
+    bare = re.search(
+        r"(?:刪除|刪掉|刪去|移除|取消|更改|修改)\s*(?:這筆|該筆|記帳)?\s*(\d{1,6})",
+        text or "",
+    )
+    if bare:
+        return int(bare.group(1)), when
+    return None, when
+
+
+def delete_expense_record(
+    session: Session, user_id: str, expense_id: int, *, when: Optional[datetime] = None
+) -> str:
+    """依編號刪除一筆記帳。沒指定月份時只刪這個月的那一號。"""
+    anchor = when or datetime.now()
+    item = find_expense_in_month(session, user_id, expense_id, anchor)
     if not item:
-        return f"找不到記帳編號 #{expense_id}，請先查「今天花了多少」確認編號。"
+        label = f"{anchor.month}月"
+        return f"找不到{label}的記帳 #{expense_id}。可先查「{label}明細」。"
     when = item.spent_at or item.created_at
     wd = _weekday_name(when) if when else "?"
     ts = when.strftime("%Y/%m/%d") if when else ""
@@ -225,13 +290,15 @@ def looks_like_refund_cancel(text: str) -> bool:
 
 
 def looks_like_refund_edit(text: str) -> bool:
-    """更改 #153 500、收回 #153 改成 500。改原收回的金額。"""
+    """更改 #153 500、更改 10月 #5 500、收回 #153 改成 500。"""
     t = (text or "").strip()
     if not re.search(r"[#＃]\s*\d+", t):
         return False
     if not re.search(r"(?:更改|修改|改成|改為)", t):
         return False
-    return bool(re.search(REFUND_WORDS, t) or re.search(r"(?:更改|修改)\s*[#＃]", t))
+    if re.search(r"(行程|會議|行事曆)", t) and not re.search(r"收回|退回", t):
+        return False
+    return bool(re.search(REFUND_WORDS, t) or re.search(r"(?:更改|修改|改成|改為)", t))
 
 
 def looks_like_refund(text: str) -> bool:
@@ -412,9 +479,12 @@ def record_refund(session: Session, user_id: str, text: str) -> dict:
             "error": f"#{show_no(target)} 最多還能收回 ${remaining:,.0f}，這次 {amount:,.0f} 超過了。"
         }
     note = f"收回#{show_no(target)} {target.note or ''}".strip()
+    spent = target.spent_at or datetime.now()
+    seq, seq_month = next_expense_seq(session, user_id, spent)
     item = Expense(
         user_id=user_id,
-        seq=next_seq(session, Expense, user_id),
+        seq=seq,
+        seq_month=seq_month,
         amount=-float(amount),
         category=target.category,
         note=note[:255],
@@ -452,9 +522,11 @@ def record_income(session: Session, user_id: str, text: str) -> dict:
         return {"error": "請寫收入金額，例如：收入 200、零用錢 200。"}
     note = _income_note(text)
     spent_at = _income_spent_at(text)
+    seq, seq_month = next_expense_seq(session, user_id, spent_at)
     item = Expense(
         user_id=user_id,
-        seq=next_seq(session, Expense, user_id),
+        seq=seq,
+        seq_month=seq_month,
         amount=float(amount),
         category=INCOME_CATEGORY,
         note=note[:255],
@@ -489,9 +561,10 @@ def _is_income_row(row: Expense) -> bool:
 def _find_refund_target(session: Session, user_id: str, text: str) -> Expense | str:
     m_id = re.search(r"[#＃]\s*(\d+)", text)
     if m_id:
-        item = find_by_seq(session, Expense, user_id, int(m_id.group(1)))
+        seq, when = parse_expense_pointer(text)
+        item = find_expense_in_month(session, user_id, int(seq or m_id.group(1)), when)
         if not item:
-            return f"找不到記帳 #{m_id.group(1)}。"
+            return f"找不到{when.month}月的記帳 #{m_id.group(1)}。可先查「{when.month}月明細」。"
         if _is_income_row(item) or (getattr(item, "kind", None) or "expense") != "expense" or item.amount <= 0:
             return f"#{show_no(item)} 不是一筆花費，不能收回。"
         return item
@@ -562,9 +635,10 @@ def cancel_refund_record(session: Session, user_id: str, text: str) -> str:
     """刪掉一筆收回。有編號就刪那筆；只有金額就找收回紀錄，不另記花費。"""
     m_id = re.search(r"[#＃]\s*(\d+)", text or "")
     if m_id:
-        item = find_by_seq(session, Expense, user_id, int(m_id.group(1)))
+        seq, when = parse_expense_pointer(text)
+        item = find_expense_in_month(session, user_id, int(seq or m_id.group(1)), when)
         if not item:
-            return f"找不到記帳 #{m_id.group(1)}。"
+            return f"找不到{when.month}月的記帳 #{m_id.group(1)}。可先查「{when.month}月明細」。"
         if not _is_refund_like(item):
             return (
                 f"#{show_no(item)} 不是收回紀錄。"
@@ -588,10 +662,22 @@ def cancel_refund_record(session: Session, user_id: str, text: str) -> str:
         for r in rows
         if _is_refund_like(r) and abs(abs(float(r.amount)) - float(amount)) < 0.01
     ]
-    today = datetime.now().date()
-    today_rows = [
-        r for r in matches if (r.spent_at or r.created_at) and (r.spent_at or r.created_at).date() == today
-    ]
+    names_month = bool(
+        re.search(r"\d{1,2}\s*月|[一二三四五六七八九十]{1,3}\s*月|本月|這個月|當月", text or "")
+    )
+    if names_month:
+        key = month_key(expense_month_anchor(text))
+        matches = [
+            r
+            for r in matches
+            if r.spent_at and month_key(r.spent_at) == key
+        ]
+        today_rows = matches
+    else:
+        today = datetime.now().date()
+        today_rows = [
+            r for r in matches if (r.spent_at or r.created_at) and (r.spent_at or r.created_at).date() == today
+        ]
     pool = today_rows or matches
     if not pool:
         return (
@@ -612,15 +698,15 @@ def cancel_refund_record(session: Session, user_id: str, text: str) -> str:
 
 def update_refund_amount(session: Session, user_id: str, text: str) -> str:
     """改某一筆收回的金額，不新增一筆。"""
-    m_id = re.search(r"[#＃]\s*(\d+)", text or "")
-    if not m_id:
+    seq, when = parse_expense_pointer(text)
+    if not seq:
         return "請指定要改的收回編號，例如：更改 #153 500。"
     amount = _extract_money_amount(text)
     if amount is None or amount <= 0:
-        return f"請寫新的收回金額，例如：更改 #{m_id.group(1)} 500。"
-    item = find_by_seq(session, Expense, user_id, int(m_id.group(1)))
+        return f"請寫新的收回金額，例如：更改 #{seq} 500。"
+    item = find_expense_in_month(session, user_id, seq, when)
     if not item:
-        return f"找不到記帳 #{m_id.group(1)}。"
+        return f"找不到{when.month}月的記帳 #{seq}。可先查「{when.month}月明細」。"
     if not _is_refund_like(item):
         return f"#{show_no(item)} 不是收回紀錄。一般花費請用「刪除 #{show_no(item)}」後重記。"
     if (getattr(item, "kind", None) or "") != "refund" or not item.related_id:
